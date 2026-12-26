@@ -106,7 +106,7 @@ export function createUpdater({ pluginRoot, reloadCore }) {
       bundledVersion: bundled?.version || '',
       bundledNewer,
       canAutoUpdate: git || bundledNewer,
-      repoUrl: current.repoUrl || 'https://github.com/hey8v0/ST-iPhonie-companion',
+      repoUrl: current.repoUrl || 'https://github.com/ginhoor/ST-iPhone',
     };
   }
 

@@ -3,7 +3,7 @@
 
 export const COMPANION_ID = 'st-iphonie-companion';
 export const COMPANION_DEFAULT_PATH = '/api/plugins/st-iphonie-companion';
-export const COMPANION_REPO = 'https://github.com/hey8v0/ST-iPhonie-companion';
+export const COMPANION_REPO = 'https://github.com/ginhoor/ST-iPhone';
 export const COMPANION_MUSIC_SOURCE_ID = 'companion-music';
 export const COMPANION_MUSIC_PLATFORMS = Object.freeze(['netease', 'qq', 'kuwo', 'migu', 'bilibili', 'fivesing', 'jamendo']);
 

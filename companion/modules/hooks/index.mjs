@@ -57,7 +57,18 @@ export async function registerHooksModule(router, ctx) {
       body: String(body?.body || '测试事件推送成功').slice(0, 500),
     };
     ctx.events.emit('push.notification', payload);
-    json({ ok: true, deliveredSse: ctx.events.clientCount(), payload });
+    let webPush = null;
+    if (body?.webPush === true) {
+      const pushApi = ctx.getModule?.('push')?.api;
+      if (typeof pushApi?.sendToAll === 'function') {
+        webPush = await pushApi.sendToAll({
+          title: payload.title,
+          body: payload.body,
+          data: { kind: 'hooks-test', url: '/?stip_push=hooks' },
+        });
+      }
+    }
+    json({ ok: true, deliveredSse: ctx.events.clientCount(), payload, ...(webPush ? { webPush } : {}) });
   });
 
   return {

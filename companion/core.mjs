@@ -8,7 +8,7 @@ import { createCookieStore } from './lib/cookies.mjs';
 import { createEventBus } from './lib/events.mjs';
 import { createScheduler } from './lib/scheduler.mjs';
 
-export async function createCompanionCore({ pluginRoot, dataDir, reloadCore, reloadToken = '', fetcher = globalThis.fetch } = {}) {
+export async function createCompanionCore({ pluginRoot, dataDir, userDataDir = null, now = null, reloadCore, reloadToken = '', fetcher = globalThis.fetch } = {}) {
   const root = path.resolve(pluginRoot);
   const tokenQuery = reloadToken ? `?v=${encodeURIComponent(String(reloadToken))}` : '';
   const importFresh = relPath => import(`${pathToFileURL(path.join(root, relPath)).href}${tokenQuery}`);
@@ -40,6 +40,8 @@ export async function createCompanionCore({ pluginRoot, dataDir, reloadCore, rel
     events,
     scheduler,
     fetcher,
+    userDataDir,
+    now,
     reloadToken,
     importRel,
     addCapabilities: list => {
@@ -73,6 +75,7 @@ export async function createCompanionCore({ pluginRoot, dataDir, reloadCore, rel
     ['modules/tts/index.mjs', 'registerTtsModule'],
     ['modules/vector/index.mjs', 'registerVectorModule'],
     ['modules/books/index.mjs', 'registerBooksModule'],
+    ['modules/push/index.mjs', 'registerPushModule'],
     ['modules/hooks/index.mjs', 'registerHooksModule'],
   ];
   for (const [rel, exportName] of moduleEntries) {

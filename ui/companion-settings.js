@@ -12,6 +12,7 @@ const CAP_LABELS = Object.freeze({
   tts: '免费 Edge-TTS',
   vector: '长篇向量硬盘索引',
   books: '书架在线/OPDS 书库',
+  push: 'PWA 离线推送',
   hooks: '扩展底座',
 });
 
