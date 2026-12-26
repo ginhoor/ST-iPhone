@@ -248,14 +248,15 @@ function postViaHttpProxy({ targetUrl, proxyUrl, headers, body, timeoutMs }) {
       });
       tlsSocket.on('error', err => fail(new Error(`推送 TLS 握手失败: ${err.message}`)));
       tlsSocket.once('secureConnect', () => {
+        const agent = new https.Agent({ keepAlive: false });
+        agent.createConnection = () => tlsSocket;
         pushReq = https.request({
           hostname: targetUrl.hostname,
           port: targetPort,
           path: `${targetUrl.pathname}${targetUrl.search}`,
           method: 'POST',
           headers,
-          agent: false,
-          createConnection: () => tlsSocket,
+          agent,
         }, pushRes => {
           const chunks = [];
           pushRes.on('data', chunk => {
@@ -267,7 +268,7 @@ function postViaHttpProxy({ targetUrl, proxyUrl, headers, body, timeoutMs }) {
           });
           pushRes.on('error', err => fail(new Error(`读取推送响应失败: ${err.message}`)));
         });
-        pushReq.on('error', err => fail(new Error(`发送推送请求失败: ${err.message}`)));
+        pushReq.on('error', err => fail(new Error(`发送推送请求失败: ${err.message || err.code || err.name}`)));
         pushReq.end(body);
       });
     });
