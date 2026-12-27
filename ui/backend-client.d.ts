@@ -394,7 +394,7 @@ export interface NovelAISubscription { tier: number; active: boolean; /** Subscr
 export interface DrawQuote { params: DrawParams; clamped: boolean; /** null when the subscription is unknown. */ free: boolean | null; guard: boolean; v5: boolean; usage: NovelAISubscription['usage'];
     /** The vibes this picture would use; vibeAnlas: what encoding them and vibes past four add (2 each). */
     vibes: VibePlan; vibeAnlas: number; /** 角色参考: Anlas they add; base: a base picture is used. */ referenceAnlas?: number; base?: boolean;
-    /** GPT / ComfyUI only: which engine; paid: GPT (every picture costs money). */
+    /** GPT / ComfyUI only: which engine; paid: GPT when 每张先问 is enabled. */
     engine?: DrawEngine; paid?: boolean; }
 export interface DrawCharacter { prompt: string; negative?: string; /** 0-24 on a 5x5 grid, -1 lets the model decide. */ position: number; /** V5: anywhere in the picture, 0-1 (other models take the nearest grid cell). */ center?: { x: number; y: number }; /** false: left out of this picture. */ enabled?: boolean; }
 export interface DrawInput { prompt: string; negative?: string; characters?: DrawCharacter[]; params?: Partial<DrawParams>; allowPaid?: boolean; name?: string; /** Queue key; the same key joins the waiting job. */ key?: string; label?: string; /** Optional style preset name recorded in album photo metadata. */ styleName?: string;

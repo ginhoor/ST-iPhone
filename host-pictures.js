@@ -641,9 +641,10 @@ export function createPictureHost({context, redrawMessage = (id, message) => con
     const inputs = state === 'idle' && s.draw.enabled && backend.drawReady() ? inputsFor(s,tag,message.mes,message) : null;
     const plan = inputs ? storyReferences(message, tag, inputs) : noReferences;
     const quote = inputs && !plan.pending ? backend.drawQuote?.(inputs.params, {refs:plan.refs}) : null;
-    const reason = state === 'idle' ? (!s.draw.enabled ? '正文出图没有开启' : !backend.drawReady() ? backend.drawMissing() : s.draw.mode === 'manual' ? '等待手动配图' : !s.draw.auto ? '自动出图已关闭' : s.draw.engine === 'gpt' ? '通用生图每张都要花钱' : quote?.free === false || quote?.paid ? '这张图预计会扣点' : quote?.free === null ? '当前连接无法确认免费额度' : '这张图没有自动生成') : '';
+    const gptNeedsAsk = s.draw.engine === 'gpt' && (quote ? quote.free === false || !!quote.paid : s.draw.gpt?.ask !== false);
+    const reason = state === 'idle' ? (!s.draw.enabled ? '正文出图没有开启' : !backend.drawReady() ? backend.drawMissing() : s.draw.mode === 'manual' ? '等待手动配图' : !s.draw.auto ? '自动出图已关闭' : gptNeedsAsk ? '通用生图每张都要花钱' : quote?.free === false || quote?.paid ? '这张图预计会扣点' : quote?.free === null ? '当前连接无法确认免费额度' : '这张图没有自动生成') : '';
     const paidSource = state === 'idle' && s.draw.enabled && s.draw.mode !== 'manual' && s.draw.auto && backend.drawReady() &&
-      (s.draw.engine === 'gpt' || quote?.free === false || quote?.free === null) ? storyDrawSource(s.draw) : '';
+      (gptNeedsAsk || quote?.free === false || quote?.free === null || quote?.paid) ? storyDrawSource(s.draw) : '';
     const refNote = plan.pending ? '正在读取角色参考图' : quote?.referenceAnlas ? `${plan.name} · 参考图额外 +${quote.referenceAnlas} Anlas` : '';
     const signature = JSON.stringify([refNote, paidSource, state, pic?.url, pic?.count, pic?.width, pic?.height, folded, waiting, job?.message, reason]);
     if (el.dataset.stttsRendered === signature) return;

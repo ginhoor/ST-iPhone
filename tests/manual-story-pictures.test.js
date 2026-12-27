@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {TTSBackend} from '../core/backend.js';
 import {installDrawSettings} from '../core/backend-draw.js';
 import {drawPromptPlan, normalizeDraw, parsePictures} from '../core/draw.js';
 import {freshState, normalizeSettings} from '../core/state.js';
@@ -88,4 +89,64 @@ test('切换到手动模式时，正在返回的自动出图块不写入',async(
   await job;
   assert.equal(parsePictures(chat[1].mes).length,0);
   assert.equal(generated.length,0);
+});
+
+function gptQuote(state) {
+  return TTSBackend.prototype.engineQuote.call({settings: state}, 'gpt', state.draw.params);
+}
+
+test('通用生图 engineQuote 遵循 gpt.ask 开关',()=>{
+  const state=normalizeSettings(freshState());
+  state.draw.engine='gpt';
+  state.draw.gpt.ask=false;
+  const freeQuote=gptQuote(state);
+  assert.equal(freeQuote.free,true);
+  assert.equal(freeQuote.paid,false);
+  state.draw.gpt.ask=true;
+  const paidQuote=gptQuote(state);
+  assert.equal(paidQuote.free,false);
+  assert.equal(paidQuote.paid,true);
+});
+
+test('通用生图关闭每张先问时，手动整楼生图不弹确认；开启时照常确认',async()=>{
+  const confirm=globalThis.confirm;
+  try{
+    const off=setup();
+    off.state.draw.engine='gpt';
+    off.state.draw.gpt.ask=false;
+    off.backend.drawQuote=()=>gptQuote(off.state);
+    let asked=0;
+    globalThis.confirm=()=>{asked++;return false;};
+    assert.equal(await off.host.drawMessage(2),true);
+    assert.equal(asked,0);
+    assert.equal(off.generated.length,1);
+    assert.equal(off.generated[0].allowPaid,false);
+
+    const on=setup();
+    on.state.draw.engine='gpt';
+    on.state.draw.gpt.ask=true;
+    on.backend.drawQuote=()=>gptQuote(on.state);
+    asked=0;
+    globalThis.confirm=()=>{asked++;return false;};
+    assert.equal(await on.host.drawMessage(2),false);
+    assert.equal(asked,1);
+    assert.equal(on.generated.length,0);
+  }finally{globalThis.confirm=confirm;}
+});
+
+test('通用生图关闭每张先问时，自动出图无需 storyPaidSource；开启时跳过',async()=>{
+  const off=setup('separate');
+  Object.assign(off.state.draw,{engine:'gpt',enabled:true,auto:true,storyPaidSource:''});
+  off.state.draw.gpt.ask=false;
+  off.backend.drawQuote=()=>gptQuote(off.state);
+  await off.host.autoPictures(2);
+  assert.equal(off.generated.length,1);
+  assert.equal(off.generated[0].allowPaid,false);
+
+  const on=setup('separate');
+  Object.assign(on.state.draw,{engine:'gpt',enabled:true,auto:true,storyPaidSource:''});
+  on.state.draw.gpt.ask=true;
+  on.backend.drawQuote=()=>gptQuote(on.state);
+  await on.host.autoPictures(2);
+  assert.equal(on.generated.length,0);
 });
