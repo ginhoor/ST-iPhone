@@ -718,3 +718,306 @@ test('UI readPushDraftFromDom & normalizePushConfig audit: 0=disabled, blank/whi
   assert.equal(normalizePushConfig({ proactive: { maxUnreadProactive: false } }, baseCfg).proactive.maxUnreadProactive, 3);
   assert.equal(normalizePushConfig({ proactive: { maxUnreadProactive: 'abc' } }, savedZero).proactive.maxUnreadProactive, 0);
 });
+
+test('Proactive idle exponential backoff (backoffEnabled / maxHours): legacy defaults, doubling across midnight, heartbeat/ack reset, breaker/error safety, and fixed mode', async () => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'stip-push-backoff-'));
+  const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'stip-push-backoff-st-'));
+  let core = null;
+  let shouldFailLlm = false;
+  let llmCalls = 0;
+
+  // Base day 1 at 10:00 Asia/Shanghai (UTC 02:00)
+  const day1_10 = Date.UTC(2026, 11, 20, 2, 0, 0);
+  let fakeNow = day1_10;
+
+  try {
+    await fs.mkdir(path.join(userDataDir, 'characters'), { recursive: true });
+    await fs.writeFile(
+      path.join(userDataDir, 'characters', '林知夏.png'),
+      makePngWithChara({
+        data: { name: '林知夏', description: '自由插画设计师', personality: '温和慢热', scenario: '天目里咖啡馆' },
+      }),
+    );
+    await fs.writeFile(path.join(userDataDir, 'settings.json'), JSON.stringify({
+      oai_settings: { custom_url: 'https://llm.example.test/v1', custom_model: 'test-model' },
+    }));
+    await fs.writeFile(path.join(userDataDir, 'secrets.json'), JSON.stringify({
+      api_key_custom: [{ active: true, value: 'k-test' }],
+    }));
+    const store = createStore(dataDir);
+    // Legacy config WITHOUT backoffEnabled or maxHours
+    await store.writeJson('push', 'config', {
+      remindersEnabled: true,
+      proactive: {
+        enabled: true,
+        timezone: 'Asia/Shanghai',
+        quietStartHour: 1,
+        quietEndHour: 7,
+        dailyMax: 10,
+        maxUnreadProactive: 0,
+        morning: { enabled: false },
+        night: { enabled: false },
+        idle: { enabled: true, hours: 6, startHour: 9, endHour: 22 },
+        allowSkip: true,
+        characters: ['林知夏'],
+      },
+    });
+
+    const ecdh = crypto.createECDH('prime256v1');
+    ecdh.generateKeys();
+    const sub = {
+      endpoint: 'https://web.push.apple.com/backoff-test',
+      keys: {
+        p256dh: ecdh.getPublicKey(null, 'uncompressed').toString('base64url'),
+        auth: crypto.randomBytes(16).toString('base64url'),
+      },
+    };
+
+    core = await createCompanionCore({
+      pluginRoot: COMPANION_ROOT,
+      dataDir,
+      userDataDir,
+      now: () => fakeNow,
+      fetcher: async (url) => {
+        if (String(url).startsWith('https://web.push.apple.com')) {
+          return new Response('', { status: 201 });
+        }
+        if (String(url).includes('/chat/completions')) {
+          llmCalls++;
+          if (shouldFailLlm) return new Response('boom', { status: 500 });
+          return new Response(JSON.stringify({ choices: [{ message: { content: '忙完啦？' } }] }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      },
+    });
+    const pushApi = core.shared.getModule('push').api;
+
+    // 1) Legacy defaults normalized to backoffEnabled=true, maxHours=24
+    const st0 = await invokeRouter(core, 'GET', '/push/status');
+    assert.equal(st0.json.config.proactive.idle.backoffEnabled, true);
+    assert.equal(st0.json.config.proactive.idle.maxHours, 24);
+    assert.equal(st0.json.state.idleBackoffLevel, 0);
+    assert.equal(st0.json.state.effectiveIdleHours, 6);
+
+    await invokeRouter(core, 'POST', '/push/subscribe', { subscription: sub, deviceName: 'iPhone', standalone: true });
+    await invokeRouter(core, 'POST', '/push/heartbeat', { activeCharacter: '林知夏' });
+
+    // Day 1 16:30 (+6.5h >= 6h) -> idle fires! backoffLevel 0 -> 1 (next 12h)
+    fakeNow = day1_10 + 6.5 * 3600_000;
+    const t1 = await pushApi.runTick(fakeNow);
+    assert.equal(t1.proactiveCue, 'idle');
+    assert.equal(t1.idleBackoffLevel, 1);
+    assert.equal(t1.effectiveIdleHours, 12);
+    assert.equal(llmCalls, 1);
+
+    // Midnight rollover to Day 2 03:00 -> /push/status preserves backoffLevel=1
+    fakeNow = Date.UTC(2026, 11, 20, 19, 0, 0);
+    const stMidnight = await invokeRouter(core, 'GET', '/push/status');
+    assert.equal(stMidnight.json.state.idleBackoffLevel, 1);
+    assert.equal(stMidnight.json.state.effectiveIdleHours, 12);
+
+    // Day 2 10:00 LLM error -> must NOT bump level!
+    fakeNow = Date.UTC(2026, 11, 21, 2, 0, 0);
+    shouldFailLlm = true;
+    const tErr = await pushApi.runTick(fakeNow);
+    assert.equal(tErr.proactiveCue, 'idle');
+    assert.equal(tErr.idleBackoffLevel, 1);
+    shouldFailLlm = false;
+
+    // Day 3 10:00 unread circuit breaker -> must NOT bump backoff level
+    await invokeRouter(core, 'PUT', '/push/config', { proactive: { maxUnreadProactive: 1 } });
+    fakeNow = Date.UTC(2026, 11, 22, 2, 0, 0);
+    const tCb = await pushApi.runTick(fakeNow);
+    assert.equal(tCb.proactiveSkippedReason, 'unread_circuit_breaker');
+    assert.equal(tCb.idleBackoffLevel, 1);
+
+    // Disable unread CB and trigger Day 3 10:00 -> succeeds, bumps level 1 -> 2 (effectiveIdleHours = 24)
+    await invokeRouter(core, 'PUT', '/push/config', { proactive: { maxUnreadProactive: 0 } });
+    const t2 = await pushApi.runTick(fakeNow);
+    assert.equal(t2.proactiveCue, 'idle');
+    assert.equal(t2.idleBackoffLevel, 2);
+    assert.equal(t2.effectiveIdleHours, 24);
+
+    // Day 4 09:00 (+23h since Day 3 10:00 < 24h) -> must stay quiet!
+    fakeNow = Date.UTC(2026, 11, 23, 1, 0, 0);
+    const tQuiet = await pushApi.runTick(fakeNow);
+    assert.equal(tQuiet.proactiveCue, '');
+
+    // Day 4 11:00 (+25h >= 24h) -> fires & caps at maxHours=24
+    fakeNow = Date.UTC(2026, 11, 23, 3, 0, 0);
+    const t3 = await pushApi.runTick(fakeNow);
+    assert.equal(t3.proactiveCue, 'idle');
+    assert.equal(t3.idleBackoffLevel, 3);
+    assert.equal(t3.effectiveIdleHours, 24);
+
+    // /inbox/ack resets idleBackoffLevel to 0
+    const pending = (await invokeRouter(core, 'GET', '/push/inbox?status=pending')).json.items;
+    assert.ok(pending.length > 0);
+    await invokeRouter(core, 'POST', '/push/inbox/ack', { ids: [pending[0].id] });
+    const stAck = await invokeRouter(core, 'GET', '/push/status');
+    assert.equal(stAck.json.state.idleBackoffLevel, 0);
+    assert.equal(stAck.json.state.effectiveIdleHours, 6);
+
+    // backoffEnabled=false keeps fixed 6h interval AND does NOT bump idleBackoffLevel
+    await invokeRouter(core, 'PUT', '/push/config', { proactive: { idle: { backoffEnabled: false } } });
+    fakeNow = Date.UTC(2026, 11, 24, 2, 0, 0);
+    const tFixed = await pushApi.runTick(fakeNow);
+    assert.equal(tFixed.proactiveCue, 'idle');
+    assert.equal(tFixed.effectiveIdleHours, 6);
+    assert.equal(tFixed.idleBackoffLevel, 0);
+
+    // Reminder-only /inbox/ack must NOT reset backoff level
+    await invokeRouter(core, 'PUT', '/push/config', { proactive: { idle: { backoffEnabled: true } } });
+    fakeNow = Date.UTC(2026, 11, 25, 2, 0, 0);
+    const tBump = await pushApi.runTick(fakeNow);
+    assert.equal(tBump.idleBackoffLevel, 1);
+    await invokeRouter(core, 'POST', '/push/heartbeat', {
+      activeCharacter: '林知夏',
+      reminders: [{ id: 'rem-only', title: '喝水', text: '提醒', at: fakeNow - 1000, from: '林知夏' }],
+    });
+    // Re-bump after heartbeat reset
+    fakeNow = Date.UTC(2026, 11, 26, 2, 0, 0);
+    const tBump2 = await pushApi.runTick(fakeNow);
+    assert.equal(tBump2.idleBackoffLevel, 1);
+    // Add a pending reminder directly and ack ONLY the reminder -> backoff stays 1
+    const inboxNow = await store.readJson('push', 'inbox', []);
+    inboxNow.push({ id: 'rem-direct-1', kind: 'reminder', status: 'pending', body: '备忘' });
+    await store.writeJson('push', 'inbox', inboxNow);
+    await invokeRouter(core, 'POST', '/push/inbox/ack', { ids: ['rem-direct-1'] });
+    const stAfterRemAck = await invokeRouter(core, 'GET', '/push/status');
+    assert.equal(stAfterRemAck.json.state.idleBackoffLevel, 1);
+
+    // /heartbeat resets backoffLevel back to 0
+    await invokeRouter(core, 'POST', '/push/heartbeat', { activeCharacter: '林知夏' });
+    const stAfterHb = await invokeRouter(core, 'GET', '/push/status');
+    assert.equal(stAfterHb.json.state.idleBackoffLevel, 0);
+  } finally {
+    if (core) await core.dispose().catch(() => {});
+    await fs.rm(dataDir, { recursive: true, force: true });
+    await fs.rm(userDataDir, { recursive: true, force: true });
+  }
+});
+
+test('UI readPushDraftFromDom preserves idle backoffEnabled & maxHours fields', () => {
+  const fields = new Map([
+    ['[data-field=push-idle-backoff]', { checked: false }],
+    ['[data-field=push-idle-max-hours]', { value: '36' }],
+  ]);
+  const fakeRoot = {
+    querySelector: (sel) => fields.get(sel) || null,
+    querySelectorAll: () => [],
+  };
+  const draft = readPushDraftFromDom(fakeRoot, { proactive: { idle: { hours: 6, backoffEnabled: true, maxHours: 24 } } });
+  assert.equal(draft.proactive.idle.backoffEnabled, false);
+  assert.equal(draft.proactive.idle.maxHours, 36);
+
+  // Blank maxHours falls back to current config (never coerces to 0!)
+  fields.set('[data-field=push-idle-max-hours]', { value: '   ' });
+  const draftBlank = readPushDraftFromDom(fakeRoot, { proactive: { idle: { hours: 6, backoffEnabled: true, maxHours: 24 } } });
+  assert.equal(draftBlank.proactive.idle.maxHours, 24);
+});
+
+test('Concurrent /push/heartbeat during in-flight idle runTick is not lost-updated', async () => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'stip-push-race-'));
+  const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'stip-push-race-st-'));
+  let core = null;
+  let resolveLlm;
+  let notifyLlmStarted;
+  const llmStarted = new Promise(resolve => { notifyLlmStarted = resolve; });
+  const llmGate = new Promise(resolve => { resolveLlm = resolve; });
+  const t0 = Date.UTC(2026, 11, 20, 2, 0, 0); // Day 1 10:00 Asia/Shanghai
+  let fakeNow = t0;
+
+  try {
+    await fs.mkdir(path.join(userDataDir, 'characters'), { recursive: true });
+    await fs.writeFile(
+      path.join(userDataDir, 'characters', '林知夏.png'),
+      makePngWithChara({ data: { name: '林知夏', description: '设计师' } }),
+    );
+    await fs.writeFile(path.join(userDataDir, 'settings.json'), JSON.stringify({
+      oai_settings: { custom_url: 'https://llm.example.test/v1', custom_model: 'test-model' },
+    }));
+    await fs.writeFile(path.join(userDataDir, 'secrets.json'), JSON.stringify({
+      api_key_custom: [{ active: true, value: 'k-race' }],
+    }));
+    const store = createStore(dataDir);
+    await store.writeJson('push', 'config', {
+      remindersEnabled: true,
+      proactive: {
+        enabled: true,
+        timezone: 'Asia/Shanghai',
+        quietStartHour: 1,
+        quietEndHour: 7,
+        dailyMax: 10,
+        maxUnreadProactive: 0,
+        morning: { enabled: false },
+        night: { enabled: false },
+        idle: { enabled: true, hours: 6, backoffEnabled: true, maxHours: 24, startHour: 9, endHour: 22 },
+        allowSkip: true,
+        characters: ['林知夏'],
+      },
+    });
+
+    const ecdh = crypto.createECDH('prime256v1');
+    ecdh.generateKeys();
+    const sub = {
+      endpoint: 'https://web.push.apple.com/race-test',
+      keys: {
+        p256dh: ecdh.getPublicKey(null, 'uncompressed').toString('base64url'),
+        auth: crypto.randomBytes(16).toString('base64url'),
+      },
+    };
+
+    core = await createCompanionCore({
+      pluginRoot: COMPANION_ROOT,
+      dataDir,
+      userDataDir,
+      now: () => fakeNow,
+      fetcher: async (url) => {
+        if (String(url).startsWith('https://web.push.apple.com')) {
+          return new Response('', { status: 201 });
+        }
+        if (String(url).includes('/chat/completions')) {
+          notifyLlmStarted();
+          await llmGate;
+          return new Response(JSON.stringify({ choices: [{ message: { content: '在忙吗？' } }] }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      },
+    });
+    const pushApi = core.shared.getModule('push').api;
+    await invokeRouter(core, 'POST', '/push/subscribe', { subscription: sub, deviceName: 'iPhone', standalone: true });
+    await invokeRouter(core, 'POST', '/push/heartbeat', { activeCharacter: '林知夏' });
+
+    // Start in-flight idle tick at +7h
+    fakeNow = t0 + 7 * 3600_000;
+    const tickPromise = pushApi.runTick(fakeNow);
+    await llmStarted;
+
+    // While runTick awaits LLM, user opens app and sends heartbeat at +7h + 5s!
+    fakeNow = t0 + 7 * 3600_000 + 5_000;
+    const hbTime = fakeNow;
+    await invokeRouter(core, 'POST', '/push/heartbeat', { activeCharacter: '苏晚' });
+
+    // Now let LLM finish
+    resolveLlm();
+    const tickRes = await tickPromise;
+    assert.equal(tickRes.proactiveCue, 'idle');
+    assert.equal(tickRes.idleBackoffLevel, 0);
+
+    const stAfter = await invokeRouter(core, 'GET', '/push/status');
+    assert.equal(stAfter.json.state.lastSeenAt, hbTime);
+    assert.equal(stAfter.json.state.activeCharacter, '苏晚');
+    assert.equal(stAfter.json.state.idleBackoffLevel, 0);
+  } finally {
+    if (core) await core.dispose().catch(() => {});
+    await fs.rm(dataDir, { recursive: true, force: true });
+    await fs.rm(userDataDir, { recursive: true, force: true });
+  }
+});
