@@ -22,7 +22,7 @@ import {editTags} from './host-ask.js';
 import {downloadAction} from './download.js';
 import {plainStory, activeChatPreset} from './core/chat.js';
 import {worldInfoFor, loreOptions} from './host-lore.js';
-import {voicePlanBody, emptyVoiceBody, voicePlanRequest, combinedRequest, voicedRows, insertVoiced, audioPlanRequest, withAudio, audioSection, insertAudio} from './core/voice-plan.js';
+import {voicePlanBody, emptyVoiceBody, voicePlanRequest, combinedRequest, voicedRows, insertVoiced, isNoVoiceReply, audioPlanRequest, withAudio, audioSection, insertAudio} from './core/voice-plan.js';
 import {parseBgm} from './core/music.js';
 import {parseSounds} from './core/sounds.js';
 import {withPhone, phoneSection} from './core/chat.js';
@@ -470,6 +470,10 @@ export function createPictureHost({context, redrawMessage = (id, message) => con
         pendingAnswers.delete(id);
         if (wantVoice && !wantPictures && rawCandidates > 0 && candidates === 0) {
           stage(id, '本楼仅含主角/跳过台词，无需配音', {quoted, rawCandidates, candidates: 0});
+          return {voiced: 0, pictured: 0, bgm: 0, sounds: 0, written: false};
+        }
+        if (wantVoice && !wantPictures && (isNoVoiceReply(reply) || (quoted === 0 && rawCandidates === 0))) {
+          stage(id, '本楼无 NPC 开口台词，无需配音', {quoted, rawCandidates, candidates: 0});
           return {voiced: 0, pictured: 0, bgm: 0, sounds: 0, written: false};
         }
         if ((!wantVoice || (phoned && quoted === 0)) && !wantPictures) {

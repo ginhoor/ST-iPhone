@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { FREE_FORMAT, isPlaceholderRole, shortVoiceFormat } from '../core/protocol.js';
-import { insertVoiced, voicedRows, voicePlanRule } from '../core/voice-plan.js';
+import { insertVoiced, isNoVoiceReply, voicedRows, voicePlanRule } from '../core/voice-plan.js';
 
 const FREE_SHORT = shortVoiceFormat(FREE_FORMAT);
 
@@ -43,4 +43,13 @@ test('voicedRows strips excluded speaker inside mixed multi-tag row', () => {
 test('voicePlanRule explicitly forbids voicing player/protagonist replies', () => {
   const rule = voicePlanRule(FREE_SHORT);
   assert.match(rule, /严禁给玩家\/主角本人/);
+});
+
+test('isNoVoiceReply recognizes explicit empty-dialogue answers without matching valid or malformed rows', () => {
+  for (const ans of ['无', '无。', '【台词】\n无', '没有台词', 'none']) {
+    assert.equal(isNoVoiceReply(ans), true, `expected true: ${ans}`);
+  }
+  for (const ans of ['', '记着呢 ⇒ <i-tts>苏晚|平静|记着呢</i-tts>', '乱写的一段回复']) {
+    assert.equal(isNoVoiceReply(ans), false, `expected false: ${ans}`);
+  }
 });

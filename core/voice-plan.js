@@ -69,6 +69,12 @@ function stripExcludedTags(voiced, lines, excludeSet) {
   return (out + voiced.slice(at)).trim();
 }
 
+export function isNoVoiceReply(reply) {
+  const trimmed = String(reply ?? '').trim();
+  if (!trimmed) return false;
+  return /^(?:【台词】\s*)?(?:无|暂无|没有|没有台词|无台词|无可配音台词|无需配音|none|null|n\/a)[。！.!？?]*$/i.test(trimmed);
+}
+
 /** The rows of an answer: [said, voiced] where voiced reads as at least one non-excluded line in the format. */
 export function voicedRows(reply, format, {excludeRoles = []} = {}) {
   const rows = [];
