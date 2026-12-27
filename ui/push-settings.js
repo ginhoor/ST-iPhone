@@ -23,6 +23,54 @@ function fmtTime(ts) {
   }
 }
 
+export function readPushDraftFromDom(root, currentConfig = null) {
+  const cfg = currentConfig && typeof currentConfig === 'object' ? currentConfig : {};
+  const p = cfg.proactive && typeof cfg.proactive === 'object' ? cfg.proactive : {};
+  const num = (sel, fallback, min, max) => {
+    const raw = root?.querySelector?.(sel)?.value;
+    if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
+    const v = Math.round(Number(raw));
+    if (!Number.isFinite(v)) return fallback;
+    return Math.max(min, Math.min(max, v));
+  };
+  const chk = (sel, fallback) => {
+    const el = root?.querySelector?.(sel);
+    return el ? Boolean(el.checked) : fallback;
+  };
+  const chars = [...(root?.querySelectorAll?.('[data-push-char]:checked') || [])]
+    .map(el => el?.dataset?.pushChar)
+    .filter(Boolean);
+  return {
+    remindersEnabled: chk('[data-field=push-reminders]', cfg.remindersEnabled !== false),
+    proactive: {
+      enabled: chk('[data-field=push-proactive]', Boolean(p.enabled)),
+      timezone: p.timezone || 'Asia/Shanghai',
+      quietStartHour: num('[data-field=push-quiet-start]', p.quietStartHour ?? 1, 0, 23),
+      quietEndHour: num('[data-field=push-quiet-end]', p.quietEndHour ?? 7, 0, 23),
+      dailyMax: num('[data-field=push-daily-max]', p.dailyMax ?? 3, 0, 20),
+      maxUnreadProactive: num('[data-field=push-max-unread]', p.maxUnreadProactive ?? 2, 0, 20),
+      morning: {
+        enabled: chk('[data-field=push-morning]', p.morning?.enabled !== false),
+        startHour: p.morning?.startHour ?? 7,
+        endHour: p.morning?.endHour ?? 10,
+      },
+      night: {
+        enabled: chk('[data-field=push-night]', p.night?.enabled !== false),
+        startHour: p.night?.startHour ?? 22,
+        endHour: p.night?.endHour ?? 24,
+      },
+      idle: {
+        enabled: chk('[data-field=push-idle]', p.idle?.enabled !== false),
+        hours: num('[data-field=push-idle-hours]', p.idle?.hours ?? 6, 1, 72),
+        startHour: p.idle?.startHour ?? 9,
+        endHour: p.idle?.endHour ?? 22,
+      },
+      allowSkip: chk('[data-field=push-allow-skip]', p.allowSkip !== false),
+      characters: chars,
+    },
+  };
+}
+
 export function openPushSheet(ctx, { onChanged = () => {}, over = false } = {}) {
   const { api } = ctx;
   const d = ctx.dialog('PWA 推送通知', '', { over });
@@ -30,45 +78,7 @@ export function openPushSheet(ctx, { onChanged = () => {}, over = false } = {}) 
   let busy = '';
 
   function readDraftFromDom() {
-    const root = d.body;
-    const p = st?.config?.proactive || {};
-    const num = (sel, fallback) => {
-      const v = Number(root.querySelector(sel)?.value);
-      return Number.isFinite(v) ? v : fallback;
-    };
-    const chk = (sel, fallback) => {
-      const el = root.querySelector(sel);
-      return el ? el.checked : fallback;
-    };
-    const chars = [...root.querySelectorAll('[data-push-char]:checked')].map(el => el.dataset.pushChar).filter(Boolean);
-    return {
-      remindersEnabled: chk('[data-field=push-reminders]', st?.config?.remindersEnabled !== false),
-      proactive: {
-        enabled: chk('[data-field=push-proactive]', Boolean(p.enabled)),
-        timezone: p.timezone || 'Asia/Shanghai',
-        quietStartHour: num('[data-field=push-quiet-start]', p.quietStartHour ?? 1),
-        quietEndHour: num('[data-field=push-quiet-end]', p.quietEndHour ?? 7),
-        dailyMax: num('[data-field=push-daily-max]', p.dailyMax ?? 3),
-        morning: {
-          enabled: chk('[data-field=push-morning]', p.morning?.enabled !== false),
-          startHour: p.morning?.startHour ?? 7,
-          endHour: p.morning?.endHour ?? 10,
-        },
-        night: {
-          enabled: chk('[data-field=push-night]', p.night?.enabled !== false),
-          startHour: p.night?.startHour ?? 22,
-          endHour: p.night?.endHour ?? 24,
-        },
-        idle: {
-          enabled: chk('[data-field=push-idle]', p.idle?.enabled !== false),
-          hours: num('[data-field=push-idle-hours]', p.idle?.hours ?? 6),
-          startHour: p.idle?.startHour ?? 9,
-          endHour: p.idle?.endHour ?? 22,
-        },
-        allowSkip: chk('[data-field=push-allow-skip]', p.allowSkip !== false),
-        characters: chars,
-      },
-    };
+    return readPushDraftFromDom(d.body, st?.config);
   }
 
   function paint() {
@@ -152,6 +162,7 @@ export function openPushSheet(ctx, { onChanged = () => {}, over = false } = {}) 
       ${toggle('push-proactive', '开启后台主动消息', Boolean(pro.enabled), '关闭网页后由伴侣后端定时调用模型生成简短问候并推送（会消耗对应模型额度）。')}
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px">
         ${field('每日上限', input('push-daily-max', pro.dailyMax ?? 3, 'number', 'min="0" max="20"'))}
+        ${field('未读熔断（0=不限）', input('push-max-unread', pro.maxUnreadProactive ?? 2, 'number', 'min="0" max="20"'))}
         ${field('久未聊阈值（小时）', input('push-idle-hours', pro.idle?.hours ?? 6, 'number', 'min="1" max="72"'))}
         ${field('免打扰开始（时）', input('push-quiet-start', pro.quietStartHour ?? 1, 'number', 'min="0" max="23"'))}
         ${field('免打扰结束（时）', input('push-quiet-end', pro.quietEndHour ?? 7, 'number', 'min="0" max="23"'))}

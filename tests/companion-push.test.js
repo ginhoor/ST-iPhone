@@ -19,6 +19,8 @@ import {
 } from '../companion/modules/push/webpush.mjs';
 import { createStore } from '../companion/lib/store.mjs';
 import { cleanStoryText, parsePngChara } from '../companion/modules/push/tavern-context.mjs';
+import { normalizePushConfig } from '../companion/modules/push/index.mjs';
+import { readPushDraftFromDom } from '../ui/push-settings.js';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const COMPANION_ROOT = path.resolve(TEST_DIR, '..', 'companion');
@@ -441,4 +443,278 @@ test('Standalone mode starts cleanly without SillyTavern userDataDir', async () 
     if (core) await core.dispose().catch(() => {});
     await fs.rm(dataDir, { recursive: true, force: true });
   }
+});
+
+test('Proactive unread circuit breaker (maxUnreadProactive): compat default, threshold trip, zero LLM/log spam, reminder/ack exclusion, and 0=disabled', async () => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'stip-push-cb-data-'));
+  const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'stip-push-cb-st-'));
+  let core = null;
+  try {
+    // (5) Pre-seed legacy config on disk WITHOUT maxUnreadProactive to verify backward-compatible default = 2
+    const store = createStore(dataDir);
+    await store.writeJson('push', 'config', {
+      remindersEnabled: true,
+      proactive: {
+        enabled: true,
+        timezone: 'Asia/Shanghai',
+        quietStartHour: 1,
+        quietEndHour: 7,
+        dailyMax: 10,
+      },
+    });
+
+    await fs.mkdir(path.join(userDataDir, 'characters'), { recursive: true });
+    await fs.writeFile(
+      path.join(userDataDir, 'characters', '林知夏.png'),
+      makePngWithChara({
+        data: { name: '林知夏', description: '自由插画设计师', personality: '温和慢热', scenario: '天目里咖啡馆' },
+      }),
+    );
+    await fs.writeFile(
+      path.join(userDataDir, 'settings.json'),
+      JSON.stringify({
+        oai_settings: { custom_url: 'https://llm.example.test/v1', custom_model: 'group/sillytavern' },
+      }),
+    );
+    await fs.writeFile(
+      path.join(userDataDir, 'secrets.json'),
+      JSON.stringify({ api_key_custom: 'sk-test-cb' }),
+    );
+
+    const ua = crypto.createECDH('prime256v1');
+    ua.generateKeys();
+    const authSecret = crypto.randomBytes(16);
+    const sub = {
+      endpoint: 'https://web.push.apple.com/device-1',
+      keys: { p256dh: base64UrlEncode(ua.getPublicKey()), auth: base64UrlEncode(authSecret) },
+    };
+
+    let llmCallCount = 0;
+    let fakeNow = Date.UTC(2026, 11, 26, 0, 15, 0); // 2026-12-26 08:15 Asia/Shanghai (morning slot)
+    const mockFetcher = async (url) => {
+      if (url.startsWith('https://web.push.apple.com/')) {
+        return new Response('', { status: 201 });
+      }
+      if (url === 'https://llm.example.test/v1/chat/completions') {
+        llmCallCount++;
+        return new Response(JSON.stringify({
+          choices: [{ message: { content: `早安问候 #${llmCallCount}` } }],
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    };
+
+    core = await createCompanionCore({
+      pluginRoot: COMPANION_ROOT,
+      dataDir,
+      userDataDir,
+      now: () => fakeNow,
+      fetcher: mockFetcher,
+    });
+    const pushApi = core.shared.getModule('push').api;
+
+    // Verify legacy config resolved maxUnreadProactive = 2 & partial PUT preserves it & clamps out-of-range
+    const stInit = await invokeRouter(core, 'GET', '/push/status');
+    assert.equal(stInit.json.config.proactive.maxUnreadProactive, 2);
+    const clampHigh = await invokeRouter(core, 'PUT', '/push/config', { proactive: { maxUnreadProactive: 99 } });
+    assert.equal(clampHigh.json.config.proactive.maxUnreadProactive, 20);
+    const clampLow = await invokeRouter(core, 'PUT', '/push/config', { proactive: { maxUnreadProactive: -5 } });
+    assert.equal(clampLow.json.config.proactive.maxUnreadProactive, 0);
+    const resetDefault = await invokeRouter(core, 'PUT', '/push/config', { proactive: { maxUnreadProactive: 2 } });
+    assert.equal(resetDefault.json.config.proactive.maxUnreadProactive, 2);
+    const partialPatch = await invokeRouter(core, 'PUT', '/push/config', { proactive: { dailyMax: 8 } });
+    assert.equal(partialPatch.json.config.proactive.maxUnreadProactive, 2);
+
+    await invokeRouter(core, 'POST', '/push/subscribe', { subscription: sub, deviceName: 'iPhone PWA', standalone: true });
+
+    // (3) Pending reminders and one-shot schedules do NOT count toward maxUnreadProactive
+    await invokeRouter(core, 'POST', '/push/heartbeat', {
+      activeCharacter: '林知夏',
+      userName: '大帅',
+      reminders: [
+        { id: 'rem-a', title: '取咖啡豆', text: '下午顺路取', at: fakeNow - 2000, from: '林知夏' },
+        { id: 'rem-b', title: '接女儿下课', text: '15:55', at: fakeNow - 1000, from: '林知夏' },
+      ],
+    });
+    await invokeRouter(core, 'POST', '/push/schedule', {
+      at: fakeNow - 500,
+      character: '林知夏',
+      title: '定时提醒',
+      body: '稿子发完啦',
+    });
+
+    // (1) Tick 1 (Day 1 morning): 2 reminders + 1 schedule become pending first, still pendingProactiveCount = 0 (< 2) -> proactive morning fires!
+    const tDay1Morning = await pushApi.runTick(fakeNow);
+    assert.equal(tDay1Morning.remindersSent, 2);
+    assert.equal(tDay1Morning.schedulesSent, 1);
+    assert.equal(tDay1Morning.pendingProactiveCount, 0);
+    assert.equal(tDay1Morning.proactiveSkippedReason, '');
+    assert.equal(tDay1Morning.proactiveCue, 'morning');
+    assert.equal(llmCallCount, 1);
+
+    // Tick 2 (Day 1 night, 22:20 Asia/Shanghai): pendingProactiveCount is 1 (< 2) -> proactive night fires!
+    fakeNow = Date.UTC(2026, 11, 26, 14, 20, 0);
+    const tDay1Night = await pushApi.runTick(fakeNow);
+    assert.equal(tDay1Night.pendingProactiveCount, 1);
+    assert.equal(tDay1Night.proactiveSkippedReason, '');
+    assert.equal(tDay1Night.proactiveCue, 'night');
+    assert.equal(llmCallCount, 2);
+
+    // (2) Tick 3 (Day 2 morning, 08:20 Asia/Shanghai): pendingProactiveCount is now 2 (>= 2) -> circuit breaker trips!
+    fakeNow = Date.UTC(2026, 11, 27, 0, 20, 0);
+    const stBeforeTrip = await invokeRouter(core, 'GET', '/push/status');
+    const logsBeforeTrip = stBeforeTrip.json.logs.length;
+    assert.equal(stBeforeTrip.json.state.pendingProactiveCount, 2);
+    assert.equal(stBeforeTrip.json.state.pendingInboxCount, 5); // 2 reminders + 1 schedule + 2 proactive
+
+    const tDay2Trip1 = await pushApi.runTick(fakeNow);
+    assert.equal(tDay2Trip1.proactiveCue, '');
+    assert.equal(tDay2Trip1.proactiveSkippedReason, 'unread_circuit_breaker');
+    assert.equal(tDay2Trip1.pendingProactiveCount, 2);
+    assert.equal(llmCallCount, 2); // zero upstream LLM call
+
+    // Repeated 60s tick while still unread: zero LLM call and zero log spam
+    const tDay2Trip2 = await pushApi.runTick(fakeNow + 60_000);
+    assert.equal(tDay2Trip2.proactiveCue, '');
+    assert.equal(tDay2Trip2.proactiveSkippedReason, 'unread_circuit_breaker');
+    assert.equal(llmCallCount, 2);
+    const stAfterTrip = await invokeRouter(core, 'GET', '/push/status');
+    assert.equal(stAfterTrip.json.logs.length, logsBeforeTrip);
+
+    // (3 cont.) Ack 1 proactive message -> pendingProactiveCount drops to 1 (< 2) -> morning slot unblocks and fires immediately!
+    const pendingItems = (await invokeRouter(core, 'GET', '/push/inbox?status=pending')).json.items;
+    const firstProactive = pendingItems.find(i => i.kind === 'proactive');
+    assert.ok(firstProactive);
+    await invokeRouter(core, 'POST', '/push/inbox/ack', { ids: [firstProactive.id] });
+
+    const tDay2Unblocked = await pushApi.runTick(fakeNow + 120_000);
+    assert.equal(tDay2Unblocked.pendingProactiveCount, 1);
+    assert.equal(tDay2Unblocked.proactiveSkippedReason, '');
+    assert.equal(tDay2Unblocked.proactiveCue, 'morning');
+    assert.equal(llmCallCount, 3); // now pendingProactiveCount is 2 again
+
+    // (4) Setting maxUnreadProactive = 0 disables circuit breaker even with 2 pending proactive items
+    const disableCb = await invokeRouter(core, 'PUT', '/push/config', { proactive: { maxUnreadProactive: 0 } });
+    assert.equal(disableCb.json.config.proactive.maxUnreadProactive, 0);
+    // Partial update of another field must keep maxUnreadProactive === 0!
+    const keepZero = await invokeRouter(core, 'PUT', '/push/config', { proactive: { dailyMax: 9 } });
+    assert.equal(keepZero.json.config.proactive.maxUnreadProactive, 0);
+
+    fakeNow = Date.UTC(2026, 11, 27, 14, 30, 0); // Day 2 night
+    const tDay2NightNoCb = await pushApi.runTick(fakeNow);
+    assert.equal(tDay2NightNoCb.pendingProactiveCount, 2);
+    assert.equal(tDay2NightNoCb.proactiveSkippedReason, '');
+    assert.equal(tDay2NightNoCb.proactiveCue, 'night');
+    assert.equal(llmCallCount, 4);
+
+    // (6) Re-enable circuit breaker via POST /push/config (POST/PUT parity), verify reminders/schedules/manual trigger still work while circuit-broken
+    const postEnableCb = await invokeRouter(core, 'POST', '/push/config', { proactive: { maxUnreadProactive: 2 } });
+    assert.equal(postEnableCb.status, 200);
+    assert.equal(postEnableCb.json.config.proactive.maxUnreadProactive, 2);
+
+    // Whitespace / array / invalid values in POST/PUT must fall back to current value (2), NOT coerce to 0
+    const blankPatch = await invokeRouter(core, 'POST', '/push/config', { proactive: { maxUnreadProactive: '   ' } });
+    assert.equal(blankPatch.json.config.proactive.maxUnreadProactive, 2);
+
+    // Non-proactive or already expired/delivered items in inbox must NEVER count toward maxUnreadProactive
+    const rawInbox = await store.readJson('push', 'inbox', []);
+    rawInbox.push(
+      { id: 'exp-1', kind: 'proactive', status: 'expired', body: '旧过期消息' },
+      { id: 'del-1', kind: 'proactive', status: 'delivered', body: '已读消息' },
+      { id: 'sys-1', kind: 'system', status: 'pending', body: '系统通知' },
+    );
+    await store.writeJson('push', 'inbox', rawInbox);
+    const stCheckCounts = await invokeRouter(core, 'GET', '/push/status');
+    assert.equal(stCheckCounts.json.state.pendingProactiveCount, 3); // only the 3 pending proactive items
+
+    // Day 3 morning (pendingProactiveCount is 3 >= 2): proactive slot is circuit-broken, BUT due reminder, schedule, and manual trigger ALL succeed
+    fakeNow = Date.UTC(2026, 11, 28, 0, 25, 0);
+    await invokeRouter(core, 'POST', '/push/heartbeat', {
+      activeCharacter: '林知夏',
+      userName: '大帅',
+      reminders: [{ id: 'rem-day3', title: '早间站会', text: '08:30', at: fakeNow - 500, from: '林知夏' }],
+    });
+    await invokeRouter(core, 'POST', '/push/schedule', {
+      at: fakeNow - 300,
+      character: '林知夏',
+      title: '交稿提醒',
+      body: '初版色卡已导出',
+    });
+
+    const tDay3 = await pushApi.runTick(fakeNow);
+    assert.equal(tDay3.remindersSent, 1);
+    assert.equal(tDay3.schedulesSent, 1);
+    assert.equal(tDay3.proactiveCue, '');
+    assert.equal(tDay3.proactiveSkippedReason, 'unread_circuit_breaker');
+    assert.equal(llmCallCount, 4); // schedule used custom body, proactive skipped -> 0 new LLM calls
+
+    const manualWhileBroken = await invokeRouter(core, 'POST', '/push/trigger', { character: '林知夏', cue: 'manual' });
+    assert.equal(manualWhileBroken.status, 200);
+    assert.equal(manualWhileBroken.json.skipped, false);
+    assert.equal(llmCallCount, 5);
+  } finally {
+    if (core) await core.dispose().catch(() => {});
+    await fs.rm(dataDir, { recursive: true, force: true });
+    await fs.rm(userDataDir, { recursive: true, force: true });
+  }
+});
+
+test('UI readPushDraftFromDom & normalizePushConfig audit: 0=disabled, blank/whitespace fallback, negative/huge clamping, and checkbox serialization', () => {
+  const makeFakeRoot = (fields = {}, checkedBoxes = {}, chars = []) => ({
+    querySelector(sel) {
+      const m = /^\[data-field=([^\]]+)\]$/.exec(sel);
+      if (!m) return null;
+      const key = m[1];
+      if (Object.prototype.hasOwnProperty.call(fields, key)) {
+        return { value: fields[key], checked: Boolean(checkedBoxes[key]) };
+      }
+      if (Object.prototype.hasOwnProperty.call(checkedBoxes, key)) {
+        return { value: '', checked: Boolean(checkedBoxes[key]) };
+      }
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel === '[data-push-char]:checked') {
+        return chars.map(name => ({ dataset: { pushChar: name } }));
+      }
+      return [];
+    },
+  });
+
+  const baseCfg = normalizePushConfig({ proactive: { enabled: true, dailyMax: 5, maxUnreadProactive: 3 } });
+
+  // 1) User explicitly enters "0" -> preserves 0 (disables circuit breaker), NOT fallback
+  const draftZero = readPushDraftFromDom(
+    makeFakeRoot({ 'push-max-unread': '0', 'push-daily-max': '0' }, { 'push-proactive': true }),
+    baseCfg,
+  );
+  assert.equal(draftZero.proactive.maxUnreadProactive, 0);
+  assert.equal(draftZero.proactive.dailyMax, 0);
+  const savedZero = normalizePushConfig(draftZero, baseCfg);
+  assert.equal(savedZero.proactive.maxUnreadProactive, 0);
+  assert.equal(savedZero.proactive.dailyMax, 0);
+
+  // 2) User clears input ("" or "   ") -> falls back to current config value (3), NOT Number("") === 0!
+  const draftEmpty = readPushDraftFromDom(
+    makeFakeRoot({ 'push-max-unread': '', 'push-daily-max': '   ', 'push-idle-hours': '' }),
+    baseCfg,
+  );
+  assert.equal(draftEmpty.proactive.maxUnreadProactive, 3);
+  assert.equal(draftEmpty.proactive.dailyMax, 5);
+  assert.equal(draftEmpty.proactive.idle.hours, 6);
+
+  // 3) Negative, float, and huge numbers clamp cleanly to [0..20] integers
+  const draftOut = readPushDraftFromDom(
+    makeFakeRoot({ 'push-max-unread': '-7', 'push-daily-max': '999', 'push-quiet-start': '25', 'push-quiet-end': '-2' }),
+    baseCfg,
+  );
+  assert.equal(draftOut.proactive.maxUnreadProactive, 0);
+  assert.equal(draftOut.proactive.dailyMax, 20);
+  assert.equal(draftOut.proactive.quietStartHour, 23);
+  assert.equal(draftOut.proactive.quietEndHour, 0);
+
+  // 4) normalizePushConfig ignores non-numeric garbage (arrays, booleans, whitespace, NaN) without losing existing 0 or non-zero setting
+  assert.equal(normalizePushConfig({ proactive: { maxUnreadProactive: [] } }, baseCfg).proactive.maxUnreadProactive, 3);
+  assert.equal(normalizePushConfig({ proactive: { maxUnreadProactive: false } }, baseCfg).proactive.maxUnreadProactive, 3);
+  assert.equal(normalizePushConfig({ proactive: { maxUnreadProactive: 'abc' } }, savedZero).proactive.maxUnreadProactive, 0);
 });

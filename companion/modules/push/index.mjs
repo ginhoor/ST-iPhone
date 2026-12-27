@@ -32,6 +32,7 @@ export function defaultPushConfig() {
       quietStartHour: 1,
       quietEndHour: 7,
       dailyMax: 3,
+      maxUnreadProactive: 2,
       morning: { enabled: true, startHour: 7, endHour: 10 },
       night: { enabled: true, startHour: 22, endHour: 24 },
       idle: { enabled: true, hours: 6, startHour: 9, endHour: 22 },
@@ -42,9 +43,30 @@ export function defaultPushConfig() {
 }
 
 function clampHour(v, fallback, max = 24) {
+  if (v === undefined || v === null || typeof v === 'boolean') return fallback;
+  if (typeof v !== 'number' && typeof v !== 'string') return fallback;
+  if (typeof v === 'string' && v.trim() === '') return fallback;
   const n = Math.round(Number(v));
   if (!Number.isFinite(n)) return fallback;
   return Math.max(0, Math.min(max, n));
+}
+
+function clampBoundedInt(v, fallback, min = 0, max = 20) {
+  if (v === undefined || v === null || typeof v === 'boolean') return fallback;
+  if (typeof v !== 'number' && typeof v !== 'string') return fallback;
+  if (typeof v === 'string' && v.trim() === '') return fallback;
+  const n = Math.round(Number(v));
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
+function countPendingProactive(inbox) {
+  if (!Array.isArray(inbox)) return 0;
+  let count = 0;
+  for (const item of inbox) {
+    if (item && item.status === 'pending' && item.kind === 'proactive') count++;
+  }
+  return count;
 }
 
 function validTimezone(tz) {
@@ -61,6 +83,7 @@ export function normalizePushConfig(raw, current = defaultPushConfig()) {
   const base = current && typeof current === 'object' ? current : defaultPushConfig();
   const p = raw?.proactive && typeof raw.proactive === 'object' ? raw.proactive : {};
   const bp = base.proactive || defaultPushConfig().proactive;
+  const baseMaxUnread = clampBoundedInt(bp.maxUnreadProactive, 2, 0, 20);
   const characters = Array.isArray(p.characters)
     ? [...new Set(p.characters.map(c => String(c || '').trim().slice(0, 60)).filter(Boolean))].slice(0, 20)
     : (Array.isArray(bp.characters) ? bp.characters : []);
@@ -73,7 +96,8 @@ export function normalizePushConfig(raw, current = defaultPushConfig()) {
       timezone: p.timezone !== undefined ? validTimezone(p.timezone) : validTimezone(bp.timezone),
       quietStartHour: clampHour(p.quietStartHour ?? bp.quietStartHour, 1, 23),
       quietEndHour: clampHour(p.quietEndHour ?? bp.quietEndHour, 7, 23),
-      dailyMax: Math.max(0, Math.min(20, Math.round(Number(p.dailyMax ?? bp.dailyMax) || 0))),
+      dailyMax: clampBoundedInt(p.dailyMax, clampBoundedInt(bp.dailyMax, 3, 0, 20), 0, 20),
+      maxUnreadProactive: clampBoundedInt(p.maxUnreadProactive, baseMaxUnread, 0, 20),
       morning: {
         enabled: p.morning?.enabled !== undefined ? Boolean(p.morning.enabled) : bp.morning?.enabled !== false,
         startHour: clampHour(p.morning?.startHour ?? bp.morning?.startHour, 7, 23),
@@ -412,7 +436,13 @@ export async function registerPushModule(router, ctx) {
   async function runTick(nowOverride = null) {
     if (ticking) return { busy: true };
     ticking = true;
-    const summary = { remindersSent: 0, schedulesSent: 0, proactiveCue: '' };
+    const summary = {
+      remindersSent: 0,
+      schedulesSent: 0,
+      proactiveCue: '',
+      proactiveSkippedReason: '',
+      pendingProactiveCount: 0,
+    };
     try {
       const now = nowOverride !== null ? Number(nowOverride) : nowFn();
       const config = await readConfig();
@@ -510,61 +540,70 @@ export async function registerPushModule(router, ctx) {
         if (changed) await writeSchedules(remaining);
       }
 
-      // 3. Proactive clock slots
+      // 3. Proactive clock slots (with consecutive unread proactive circuit breaker)
       if (
         config.proactive.enabled &&
         subs.length > 0 &&
         !inHourRange(clock.hour, config.proactive.quietStartHour, config.proactive.quietEndHour) &&
         (config.proactive.dailyMax <= 0 || state.sentCount < config.proactive.dailyMax)
       ) {
-        const attempted = new Set(state.attemptedSlots || []);
-        let cue = '';
-        if (
-          config.proactive.morning.enabled &&
-          inHourRange(clock.hour, config.proactive.morning.startHour, config.proactive.morning.endHour) &&
-          !attempted.has('morning')
-        ) {
-          cue = 'morning';
-        } else if (
-          config.proactive.night.enabled &&
-          inHourRange(clock.hour, config.proactive.night.startHour, config.proactive.night.endHour) &&
-          !attempted.has('night')
-        ) {
-          cue = 'night';
-        } else if (
-          config.proactive.idle.enabled &&
-          inHourRange(clock.hour, config.proactive.idle.startHour, config.proactive.idle.endHour) &&
-          !attempted.has('idle')
-        ) {
-          const chars = await listCharacters(userDataDir);
-          const newestChat = Math.max(0, state.lastSeenAt || 0, ...chars.map(c => c.lastChatAt || 0));
-          const idleMs = config.proactive.idle.hours * 3600_000;
-          if (newestChat > 0 && now - newestChat >= idleMs) {
-            cue = 'idle';
-          }
-        }
+        const inbox = await readInbox();
+        const pendingProactiveCount = countPendingProactive(inbox);
+        summary.pendingProactiveCount = pendingProactiveCount;
+        const maxUnread = config.proactive.maxUnreadProactive;
 
-        if (cue) {
-          attempted.add(cue);
-          state.attemptedSlots = [...attempted];
-          stateDirty = true;
-          await writeState(state);
-          stateDirty = false;
-          summary.proactiveCue = cue;
-          try {
-            await dispatchProactive({ cue, countAsDaily: true, stateRef: state });
-          } catch (err) {
-            await appendLog({
-              kind: cue,
-              character: state.activeCharacter || '',
-              title: `主动消息（${cue}）`,
-              body: '',
-              sent: 0,
-              failed: 1,
-              expiredRemoved: 0,
-              status: 'error',
-              error: String(err?.message || '生成失败').slice(0, 200),
-            });
+        if (maxUnread > 0 && pendingProactiveCount >= maxUnread) {
+          summary.proactiveSkippedReason = 'unread_circuit_breaker';
+        } else {
+          const attempted = new Set(state.attemptedSlots || []);
+          let cue = '';
+          if (
+            config.proactive.morning.enabled &&
+            inHourRange(clock.hour, config.proactive.morning.startHour, config.proactive.morning.endHour) &&
+            !attempted.has('morning')
+          ) {
+            cue = 'morning';
+          } else if (
+            config.proactive.night.enabled &&
+            inHourRange(clock.hour, config.proactive.night.startHour, config.proactive.night.endHour) &&
+            !attempted.has('night')
+          ) {
+            cue = 'night';
+          } else if (
+            config.proactive.idle.enabled &&
+            inHourRange(clock.hour, config.proactive.idle.startHour, config.proactive.idle.endHour) &&
+            !attempted.has('idle')
+          ) {
+            const chars = await listCharacters(userDataDir);
+            const newestChat = Math.max(0, state.lastSeenAt || 0, ...chars.map(c => c.lastChatAt || 0));
+            const idleMs = config.proactive.idle.hours * 3600_000;
+            if (newestChat > 0 && now - newestChat >= idleMs) {
+              cue = 'idle';
+            }
+          }
+
+          if (cue) {
+            attempted.add(cue);
+            state.attemptedSlots = [...attempted];
+            stateDirty = true;
+            await writeState(state);
+            stateDirty = false;
+            summary.proactiveCue = cue;
+            try {
+              await dispatchProactive({ cue, countAsDaily: true, stateRef: state });
+            } catch (err) {
+              await appendLog({
+                kind: cue,
+                character: state.activeCharacter || '',
+                title: `主动消息（${cue}）`,
+                body: '',
+                sent: 0,
+                failed: 1,
+                expiredRemoved: 0,
+                status: 'error',
+                error: String(err?.message || '生成失败').slice(0, 200),
+              });
+            }
           }
         }
       }
@@ -619,6 +658,7 @@ export async function registerPushModule(router, ctx) {
         lastSeenAt: state.lastSeenAt,
         activeCharacter: state.activeCharacter,
         pendingInboxCount: inbox.filter(i => i.status === 'pending').length,
+        pendingProactiveCount: countPendingProactive(inbox),
         scheduleCount: schedules.length,
       },
       logs: logs.slice(0, 20),
@@ -667,13 +707,15 @@ export async function registerPushModule(router, ctx) {
     json({ ok: true, removed: next.length < list.length, count: next.length });
   });
 
-  router.put('/config', async ({ readJson, json }) => {
+  const saveConfigRoute = async ({ readJson, json }) => {
     const body = await readJson();
     const current = await readConfig();
     const next = normalizePushConfig(body, current);
     await ctx.store.writeJson('push', 'config', next);
     json({ ok: true, config: next });
-  });
+  };
+  router.put('/config', saveConfigRoute);
+  router.post('/config', saveConfigRoute);
 
   router.post('/heartbeat', async ({ readJson, json }) => {
     const body = await readJson().catch(() => ({}));
