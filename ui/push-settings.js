@@ -62,6 +62,8 @@ export function readPushDraftFromDom(root, currentConfig = null) {
       idle: {
         enabled: chk('[data-field=push-idle]', p.idle?.enabled !== false),
         hours: num('[data-field=push-idle-hours]', p.idle?.hours ?? 6, 1, 72),
+        backoffEnabled: chk('[data-field=push-idle-backoff]', p.idle?.backoffEnabled !== false),
+        maxHours: num('[data-field=push-idle-max-hours]', p.idle?.maxHours ?? 24, 1, 168),
         startHour: p.idle?.startHour ?? 9,
         endHour: p.idle?.endHour ?? 22,
       },
@@ -164,6 +166,7 @@ export function openPushSheet(ctx, { onChanged = () => {}, over = false } = {}) 
         ${field('每日上限', input('push-daily-max', pro.dailyMax ?? 3, 'number', 'min="0" max="20"'))}
         ${field('未读熔断（0=不限）', input('push-max-unread', pro.maxUnreadProactive ?? 2, 'number', 'min="0" max="20"'))}
         ${field('久未聊阈值（小时）', input('push-idle-hours', pro.idle?.hours ?? 6, 'number', 'min="1" max="72"'))}
+        ${field('退避上限（小时）', input('push-idle-max-hours', pro.idle?.maxHours ?? 24, 'number', 'min="1" max="168"'))}
         ${field('免打扰开始（时）', input('push-quiet-start', pro.quietStartHour ?? 1, 'number', 'min="0" max="23"'))}
         ${field('免打扰结束（时）', input('push-quiet-end', pro.quietEndHour ?? 7, 'number', 'min="0" max="23"'))}
       </div>
@@ -171,6 +174,7 @@ export function openPushSheet(ctx, { onChanged = () => {}, over = false } = {}) 
         ${toggle('push-morning', '早安问候（07:00–10:00）', pro.morning?.enabled !== false)}
         ${toggle('push-night', '睡前问候（22:00–24:00）', pro.night?.enabled !== false)}
         ${toggle('push-idle', '久未聊关心（09:00–22:00）', pro.idle?.enabled !== false)}
+        ${toggle('push-idle-backoff', '静默指数退避（未回应自动拉长间隔）', pro.idle?.backoffEnabled !== false, '连续无人回应时按 2 倍拉长久未聊提醒间隔，直到退避上限；打开小手机或已读消息后自动归零。')}
         ${toggle('push-allow-skip', '剧情紧张时允许跳过（[SKIP]）', pro.allowSkip !== false, '避免在激烈冲突或关键剧情中发日常问候导致出戏。')}
       </div>
       <div style="margin-top:10px"><strong style="font-size:13px">允许主动联系的角色</strong>${charList}</div>

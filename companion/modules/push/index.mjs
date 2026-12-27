@@ -35,7 +35,7 @@ export function defaultPushConfig() {
       maxUnreadProactive: 2,
       morning: { enabled: true, startHour: 7, endHour: 10 },
       night: { enabled: true, startHour: 22, endHour: 24 },
-      idle: { enabled: true, hours: 6, startHour: 9, endHour: 22 },
+      idle: { enabled: true, hours: 6, backoffEnabled: true, maxHours: 24, startHour: 9, endHour: 22 },
       allowSkip: true,
       characters: [],
     },
@@ -58,6 +58,14 @@ function clampBoundedInt(v, fallback, min = 0, max = 20) {
   const n = Math.round(Number(v));
   if (!Number.isFinite(n)) return fallback;
   return Math.max(min, Math.min(max, n));
+}
+
+export function computeEffectiveIdleHours(idleCfg, backoffLevel = 0) {
+  const baseHours = Math.max(1, Math.min(72, Number(idleCfg?.hours) || 6));
+  if (idleCfg?.backoffEnabled === false) return baseHours;
+  const maxHours = Math.max(baseHours, Math.min(168, Number(idleCfg?.maxHours) || 24));
+  const lvl = Math.max(0, Math.min(5, Math.round(Number(backoffLevel) || 0)));
+  return Math.min(maxHours, baseHours * Math.pow(2, lvl));
 }
 
 function countPendingProactive(inbox) {
@@ -108,12 +116,20 @@ export function normalizePushConfig(raw, current = defaultPushConfig()) {
         startHour: clampHour(p.night?.startHour ?? bp.night?.startHour, 22, 23),
         endHour: clampHour(p.night?.endHour ?? bp.night?.endHour, 24, 24),
       },
-      idle: {
-        enabled: p.idle?.enabled !== undefined ? Boolean(p.idle.enabled) : bp.idle?.enabled !== false,
-        hours: Math.max(1, Math.min(72, Number(p.idle?.hours ?? bp.idle?.hours) || 6)),
-        startHour: clampHour(p.idle?.startHour ?? bp.idle?.startHour, 9, 23),
-        endHour: clampHour(p.idle?.endHour ?? bp.idle?.endHour, 22, 24),
-      },
+      idle: (() => {
+        const bi = bp.idle || {};
+        const pi = p.idle || {};
+        const hours = clampBoundedInt(pi.hours, clampBoundedInt(bi.hours, 6, 1, 72), 1, 72);
+        const rawMax = clampBoundedInt(pi.maxHours, clampBoundedInt(bi.maxHours, 24, 1, 168), 1, 168);
+        return {
+          enabled: pi.enabled !== undefined ? Boolean(pi.enabled) : bi.enabled !== false,
+          hours,
+          backoffEnabled: pi.backoffEnabled !== undefined ? Boolean(pi.backoffEnabled) : bi.backoffEnabled !== false,
+          maxHours: Math.max(hours, rawMax),
+          startHour: clampHour(pi.startHour ?? bi.startHour, 9, 23),
+          endHour: clampHour(pi.endHour ?? bi.endHour, 22, 24),
+        };
+      })(),
       allowSkip: p.allowSkip !== undefined ? Boolean(p.allowSkip) : bp.allowSkip !== false,
       characters,
     },
@@ -211,6 +227,8 @@ export async function registerPushModule(router, ctx) {
       sentCount: Number(state.sentCount) || 0,
       attemptedSlots: Array.isArray(state.attemptedSlots) ? state.attemptedSlots : [],
       lastSeenAt: Number(state.lastSeenAt) || 0,
+      idleBackoffLevel: clampBoundedInt(state.idleBackoffLevel, 0, 0, 5),
+      lastIdleSentAt: Number(state.lastIdleSentAt) || 0,
       activeCharacter: String(state.activeCharacter || ''),
       activeCardKey: String(state.activeCardKey || ''),
       userName: String(state.userName || '你'),
@@ -220,9 +238,17 @@ export async function registerPushModule(router, ctx) {
       out.day = day;
       out.sentCount = 0;
       out.attemptedSlots = [];
+      // Preserve idleBackoffLevel and lastIdleSentAt across midnight rollover!
     }
     return out;
   };
+  let stateLock = Promise.resolve();
+  function withStateLock(fn) {
+    const next = stateLock.then(fn, fn);
+    stateLock = next.catch(() => {});
+    return next;
+  }
+
   const writeState = state => ctx.store.writeJson('push', 'state', {
     ...state,
     notifiedReminderIds: (state.notifiedReminderIds || []).slice(-MAX_NOTIFIED_REMINDERS),
@@ -425,8 +451,12 @@ export async function registerPushModule(router, ctx) {
     }, { topic: `char-${cue}` });
 
     if (countAsDaily) {
-      state.sentCount = (state.sentCount || 0) + 1;
-      await writeState(state);
+      await withStateLock(async () => {
+        const fresh = await readState(clock.day);
+        fresh.sentCount = (fresh.sentCount || 0) + 1;
+        await writeState(fresh);
+        if (stateRef) stateRef.sentCount = fresh.sentCount;
+      });
     }
 
     return { ok: true, skipped: false, character: character.name, item, delivery };
@@ -442,6 +472,8 @@ export async function registerPushModule(router, ctx) {
       proactiveCue: '',
       proactiveSkippedReason: '',
       pendingProactiveCount: 0,
+      idleBackoffLevel: 0,
+      effectiveIdleHours: 0,
     };
     try {
       const now = nowOverride !== null ? Number(nowOverride) : nowFn();
@@ -450,6 +482,8 @@ export async function registerPushModule(router, ctx) {
       const state = await readState(clock.day);
       const subs = await readSubs();
       let stateDirty = false;
+      summary.idleBackoffLevel = state.idleBackoffLevel;
+      summary.effectiveIdleHours = computeEffectiveIdleHours(config.proactive.idle, state.idleBackoffLevel);
 
       // 1. Reminders (heartbeat-synced + st-iphonie-notes.json)
       if (config.remindersEnabled && subs.length > 0) {
@@ -576,21 +610,47 @@ export async function registerPushModule(router, ctx) {
           ) {
             const chars = await listCharacters(userDataDir);
             const newestChat = Math.max(0, state.lastSeenAt || 0, ...chars.map(c => c.lastChatAt || 0));
-            const idleMs = config.proactive.idle.hours * 3600_000;
-            if (newestChat > 0 && now - newestChat >= idleMs) {
+            const effectiveIdleHours = computeEffectiveIdleHours(config.proactive.idle, state.idleBackoffLevel);
+            summary.effectiveIdleHours = effectiveIdleHours;
+            const referenceTs = state.lastIdleSentAt > newestChat ? state.lastIdleSentAt : newestChat;
+            const idleMs = effectiveIdleHours * 3600_000;
+            if (newestChat > 0 && now - referenceTs >= idleMs) {
               cue = 'idle';
             }
           }
 
           if (cue) {
-            attempted.add(cue);
-            state.attemptedSlots = [...attempted];
-            stateDirty = true;
-            await writeState(state);
+            await withStateLock(async () => {
+              const fresh = await readState(clock.day);
+              const freshAttempted = new Set(fresh.attemptedSlots || []);
+              freshAttempted.add(cue);
+              fresh.attemptedSlots = [...freshAttempted];
+              await writeState(fresh);
+              Object.assign(state, fresh);
+            });
             stateDirty = false;
             summary.proactiveCue = cue;
+            const lastSeenBeforeDispatch = state.lastSeenAt || 0;
             try {
-              await dispatchProactive({ cue, countAsDaily: true, stateRef: state });
+              const res = await dispatchProactive({ cue, countAsDaily: true, stateRef: state });
+              if (cue === 'idle' && res && !res.skipped) {
+                const deliveredCount = Number(res.delivery?.sent || 0);
+                await withStateLock(async () => {
+                  const fresh = await readState(clock.day);
+                  if (deliveredCount > 0) {
+                    fresh.lastIdleSentAt = now;
+                    if (
+                      config.proactive.idle.backoffEnabled !== false &&
+                      (fresh.lastSeenAt || 0) <= lastSeenBeforeDispatch
+                    ) {
+                      fresh.idleBackoffLevel = Math.min(5, (fresh.idleBackoffLevel || 0) + 1);
+                    }
+                  }
+                  await writeState(fresh);
+                  summary.idleBackoffLevel = fresh.idleBackoffLevel;
+                  summary.effectiveIdleHours = computeEffectiveIdleHours(config.proactive.idle, fresh.idleBackoffLevel);
+                });
+              }
             } catch (err) {
               await appendLog({
                 kind: cue,
@@ -656,6 +716,9 @@ export async function registerPushModule(router, ctx) {
         day: state.day,
         sentCount: state.sentCount,
         lastSeenAt: state.lastSeenAt,
+        idleBackoffLevel: state.idleBackoffLevel,
+        effectiveIdleHours: computeEffectiveIdleHours(config.proactive.idle, state.idleBackoffLevel),
+        lastIdleSentAt: state.lastIdleSentAt,
         activeCharacter: state.activeCharacter,
         pendingInboxCount: inbox.filter(i => i.status === 'pending').length,
         pendingProactiveCount: countPendingProactive(inbox),
@@ -722,18 +785,21 @@ export async function registerPushModule(router, ctx) {
     const now = nowFn();
     const config = await readConfig();
     const clock = localClockParts(now, config.proactive.timezone);
-    const state = await readState(clock.day);
-    state.lastSeenAt = now;
-    if (typeof body?.activeCharacter === 'string') {
-      state.activeCharacter = body.activeCharacter.trim().slice(0, 60);
-    }
-    if (typeof body?.activeCardKey === 'string') {
-      state.activeCardKey = body.activeCardKey.trim().slice(0, 120);
-    }
-    if (typeof body?.userName === 'string' && body.userName.trim()) {
-      state.userName = body.userName.trim().slice(0, 40);
-    }
-    await writeState(state);
+    await withStateLock(async () => {
+      const state = await readState(clock.day);
+      state.lastSeenAt = now;
+      state.idleBackoffLevel = 0;
+      if (typeof body?.activeCharacter === 'string') {
+        state.activeCharacter = body.activeCharacter.trim().slice(0, 60);
+      }
+      if (typeof body?.activeCardKey === 'string') {
+        state.activeCardKey = body.activeCardKey.trim().slice(0, 120);
+      }
+      if (typeof body?.userName === 'string' && body.userName.trim()) {
+        state.userName = body.userName.trim().slice(0, 40);
+      }
+      await writeState(state);
+    });
 
     if (Array.isArray(body?.reminders)) {
       const cleaned = body.reminders
@@ -792,14 +858,29 @@ export async function registerPushModule(router, ctx) {
     const list = await readInbox();
     const now = nowFn();
     let acked = 0;
+    let proactiveAcked = 0;
     for (const item of list) {
       if (ids.has(String(item.id)) && item.status !== 'delivered') {
         item.status = 'delivered';
         item.deliveredAt = now;
         acked++;
+        if (item.kind === 'proactive') proactiveAcked++;
       }
     }
-    if (acked > 0) await ctx.store.writeJson('push', 'inbox', list);
+    if (acked > 0) {
+      await ctx.store.writeJson('push', 'inbox', list);
+      if (proactiveAcked > 0) {
+        await withStateLock(async () => {
+          const config = await readConfig();
+          const clock = localClockParts(now, config.proactive.timezone);
+          const state = await readState(clock.day);
+          if (state.idleBackoffLevel > 0) {
+            state.idleBackoffLevel = 0;
+            await writeState(state);
+          }
+        });
+      }
+    }
     json({ ok: true, acked });
   });
 
