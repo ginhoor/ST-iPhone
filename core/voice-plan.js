@@ -18,6 +18,7 @@ export function voicePlanRule(format) {
     '找出正文里每一句角色真正说出口的台词（一般在引号里）；旁白、动作、心理描写和没说出口的话都不要。',
     `每句台词输出一行：先写正文里这句台词的原话（一字不差，不带引号），然后写「 ${VOICE_ARROW} 」，再按上面的台词格式写这句台词。一句很长的话可以在 ${VOICE_ARROW} 后面写成好几组，但左边始终是正文里的整句原话。`,
     `例：今天天气真好 ${VOICE_ARROW} ${sample}`,
+    '严禁给玩家/主角本人（如「你」「我」「主角」「玩家」或当前用户人设名）说的话、发的简短文字回复（如“好”字）或旁白引用加配音标签；只给 NPC 真正说出口的台词配音。',
     '按正文里的先后顺序，一句一行，只输出这些行，不要标题、解释或别的内容。正文里没有台词就只输出「无」。'].join('\n');
 }
 const voiceSystem = (rules, format) => [String(rules || '').trim(), voicePlanRule(format)].filter(Boolean).join('\n\n');
@@ -45,14 +46,42 @@ export function combinedRequest({rules, format, pictures}) {
     {role: 'user', content: String(user.content).replace(/（请输出 \d+ 个出图块。）\s*$/, `（先在【台词】下面一句一行给台词配音；再在【配图】下面输出 ${count} 个出图块。）`)}];
 }
 
-/** The rows of an answer: [said, voiced] where voiced reads as at least one line in the format. */
-export function voicedRows(reply, format) {
+function makeExcludeSet(excludeRoles) {
+  const out = new Set();
+  for (const r of Array.isArray(excludeRoles) ? excludeRoles : []) {
+    const clean = String(r || '').trim().toLowerCase();
+    if (clean) out.add(clean);
+  }
+  return out;
+}
+
+function stripExcludedTags(voiced, lines, excludeSet) {
+  if (!excludeSet.size || !lines.length) return voiced;
+  const keep = lines.filter(l => !excludeSet.has(String(l.role || '').trim().toLowerCase()));
+  if (keep.length === lines.length) return voiced;
+  if (!keep.length) return '';
+  let out = '', at = 0;
+  for (const l of lines) {
+    out += voiced.slice(at, l.start);
+    if (!excludeSet.has(String(l.role || '').trim().toLowerCase())) out += voiced.slice(l.start, l.end);
+    at = l.end;
+  }
+  return (out + voiced.slice(at)).trim();
+}
+
+/** The rows of an answer: [said, voiced] where voiced reads as at least one non-excluded line in the format. */
+export function voicedRows(reply, format, {excludeRoles = []} = {}) {
   const rows = [];
+  const excludeSet = makeExcludeSet(excludeRoles);
   for (const raw of String(reply).split(/\r?\n/)) {
     const m = raw.match(/^\s*(?:[-*•·]|\d+[.、)）])?\s*(.+?)\s*(?:⇒|=>|→|➡)\s*(.+?)\s*$/);
     if (!m) continue;
-    const said = m[1].replace(new RegExp(`^[${OPEN}]+|[${CLOSE}]+$`, 'g'), '').trim(), voiced = m[2].trim();
-    if (said && parseDialogue(voiced, format).length) rows.push([said, voiced]);
+    const said = m[1].replace(new RegExp(`^[${OPEN}]+|[${CLOSE}]+$`, 'g'), '').trim(), voicedRaw = m[2].trim();
+    if (!said) continue;
+    const lines = parseDialogue(voicedRaw, format);
+    if (!lines.length) continue;
+    const voiced = stripExcludedTags(voicedRaw, lines, excludeSet);
+    if (voiced && parseDialogue(voiced, format).length) rows.push([said, voiced]);
   }
   return rows;
 }
@@ -62,7 +91,7 @@ export function voicedRows(reply, format) {
  * Lines are looked for in order, each after the one before; one not found after it is looked for from the start,
  * outside the places already taken. Returns {text, count}.
  */
-export function insertVoiced(message, reply, format, scope = {}) {
+export function insertVoiced(message, reply, format, scope = {}, {excludeRoles = []} = {}) {
   const source = String(message), taken = [], spans = [], {contains} = storyScope(message, scope);
   const free = (a, b) => !taken.some(([x, y]) => a < y && b > x);
   const find = (said, from) => {
@@ -87,7 +116,7 @@ export function insertVoiced(message, reply, format, scope = {}) {
     return match;
   };
   let cursor = 0;
-  for (const [said, voiced] of voicedRows(reply, format)) {
+  for (const [said, voiced] of voicedRows(reply, format, {excludeRoles})) {
     const span = find(said, cursor) || find(said, 0);
     if (!span) continue;
     taken.push(span); spans.push([...span, isFreeFormat(format)?source.slice(span[0],span[1])+voiced:voiced]);

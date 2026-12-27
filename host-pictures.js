@@ -441,11 +441,17 @@ export function createPictureHost({context, redrawMessage = (id, message) => con
         if (entry.wantVoice || entry.wantPictures) { reply = split.rest; audioPart = split.audio; }
         else { reply = ''; audioPart = split.audio || noPhone; }
       }
+      const playerExcludeRoles = (() => {
+        const name1 = String(ctx?.name1 || '').trim();
+        if (!name1) return [];
+        const hasVoicedRoute = (s?.routes || []).some(r => String(r?.name || '').trim() === name1 && !!r?.voice);
+        return hasVoicedRoute ? [] : [name1];
+      })();
       const assemble = source => {
         let text = voiceSource(force && wantPictures ? withoutPictures(source) : source, entry.scope), voiced = 0, pictured = 0, bgm = 0, sounds = 0;
         if (wantPictures && picturesAllowed()) ({text, count: pictured} = insertPlanned(text, reply, entry.scope));
         if (audioPart && (entry.wantSounds || entry.wantBgm)) ({text, bgm, sounds} = insertAudio(text, audioPart, entry.scope, {allowBgm: entry.wantBgm, allowSounds: entry.wantSounds}));
-        if (wantVoice) ({text, count: voiced} = insertVoiced(text, reply, entry.format, entry.scope));
+        if (wantVoice) ({text, count: voiced} = insertVoiced(text, reply, entry.format, entry.scope, {excludeRoles: playerExcludeRoles}));
         if (wantPictures && picturesAllowed() && !pictured && entry.extraReply) ({text, count: pictured} = insertPlanned(text, entry.extraReply, entry.scope));
         return {text, voiced, pictured, bgm, sounds};
       };
@@ -456,11 +462,16 @@ export function createPictureHost({context, redrawMessage = (id, message) => con
         if (!valid()) return skip();
         current = entry.revision.target(); result = assemble(current.mes);
       }
-      const candidates = wantVoice ? voicedRows(reply, entry.format).length : 0;
+      const rawCandidates = wantVoice ? voicedRows(reply, entry.format).length : 0;
+      const candidates = wantVoice ? voicedRows(reply, entry.format, {excludeRoles: playerExcludeRoles}).length : 0;
       const quoted = wantVoice ? (storyScope(current.mes, entry.scope).masked.match(/[“「『"][^”」』"\n]+[”」』"]/g) || []).length : 0;
       const audioCount = (result.bgm || 0) + (result.sounds || 0);
       if (!result.voiced && !result.pictured && !audioCount && !sent) {
         pendingAnswers.delete(id);
+        if (wantVoice && !wantPictures && rawCandidates > 0 && candidates === 0) {
+          stage(id, '本楼仅含主角/跳过台词，无需配音', {quoted, rawCandidates, candidates: 0});
+          return {voiced: 0, pictured: 0, bgm: 0, sounds: 0, written: false};
+        }
         if ((!wantVoice || (phoned && quoted === 0)) && !wantPictures) {
           stage(id, '本次无需添加对白配音、背景音乐或音效', {quoted, bgm: 0, sounds: 0});
           return {voiced: 0, pictured: 0, bgm: 0, sounds: 0, written: false};
